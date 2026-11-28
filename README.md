@@ -17,9 +17,18 @@ This public repository must never contain secrets, real resumes, real applicatio
 
 See [docs/overview.md](docs/overview.md) and the central [CareerOS workspace](https://github.com/FievezRomain/careeros-workspace).
 
-## Status
+## Local development
 
-Architecture and security baseline. Functional implementation will be added incrementally with tests and versioned contracts.
+```powershell
+uv sync --locked --all-groups
+Copy-Item .env.example .env
+uv run uvicorn careeros_application.bootstrap:create --factory --no-access-log
+```
+
+Use a dedicated PostgreSQL database and configure Job and OIDC endpoints.
+The service applies its migrations before readiness. Run `uv run pytest`
+for the SQLite tests or configure `TEST_APPLICATION_DATABASE_URL` with an
+isolated database ending in `_test` to exercise PostgreSQL migrations and locking.
 
 ## License
 
