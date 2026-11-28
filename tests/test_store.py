@@ -11,15 +11,29 @@ from pydantic import SecretStr
 from sqlalchemy import URL, Engine, create_engine, inspect
 from sqlalchemy.engine import make_url
 
-from careeros_application.adapters.postgresql.migrations.runner import HEAD, SqlMigrations, ledger
+from careeros_application.adapters.postgresql.migrations.runner import (
+    BASE,
+    HEAD,
+    SqlMigrations,
+    ledger,
+)
 from careeros_application.adapters.postgresql.schema import applications
 from careeros_application.adapters.postgresql.store import SqlDrafts
+from careeros_application.application.approvals import (
+    ApprovalRequest,
+    Approvals,
+    Package,
+    Receipt,
+    ResumeReview,
+)
 from careeros_application.application.drafts import (
     Actor,
+    Application,
     DraftRequest,
     Drafts,
     DuplicateApplication,
 )
+from careeros_application.domain.lifecycle import Status
 
 OWNER = Actor(
     tenant_id=UUID(int=1),
@@ -124,3 +138,105 @@ def test_concurrent_replays_return_one_identifier(engine: Engine) -> None:
         first, second = pool.map(create, [10, 11])
     assert first[0] == second[0]
     assert {first[1], second[1]} == {False, True}
+
+
+def test_upgrade_and_targeted_rollback_preserve_existing_drafts(engine: Engine) -> None:
+    draft = Application(
+        application_id=UUID(int=9),
+        opportunity_group_id=UUID(int=42),
+        opportunity_version_id=UUID(int=10),
+        status=Status.DRAFT,
+        created_at=datetime.now(UTC),
+        separate_application_confirmed=False,
+    )
+    with engine.begin() as connection:
+        ledger.create(connection)
+        applications.create(connection)
+        connection.execute(ledger.insert().values(revision=BASE))
+    registry = SqlDrafts(engine)
+    with registry.write(OWNER) as writer:
+        writer.insert(draft, "legacy-draft-0001")
+
+    migrations = SqlMigrations(engine)
+    assert not migrations.verify()
+    migrations.apply_pending()
+    assert migrations.verify()
+    assert registry.get(OWNER, draft.application_id) == draft
+    migrations.downgrade(to_drafts=True)
+    assert not migrations.verify()
+    assert not inspect(engine).has_table("application_approvals")
+    assert registry.get(OWNER, draft.application_id) == draft
+    migrations.apply_pending()
+    assert migrations.verify()
+
+
+def test_concurrent_approval_replays_one_receipt_and_keeps_draft_consistent(engine: Engine) -> None:
+    SqlMigrations(engine).apply_pending()
+    now = datetime.now(UTC)
+    draft = Application(
+        application_id=UUID(int=9),
+        opportunity_group_id=UUID(int=42),
+        opportunity_version_id=UUID(int=10),
+        status=Status.DRAFT,
+        created_at=now,
+        separate_application_confirmed=False,
+    )
+    actor = OWNER.model_copy(
+        update={
+            "scopes": OWNER.scopes
+            | {"applications:approve", "resume:versions:read", "profile:read"}
+        }
+    )
+    registry = SqlDrafts(engine)
+    with registry.write(actor) as writer:
+        writer.insert(draft, "existing-draft-0001")
+    barrier = Barrier(2, timeout=10)
+    review_calls: list[UUID] = []
+
+    class Resumes:
+        def review(self, package: Package, bearer: SecretStr, correlation_id: UUID) -> ResumeReview:
+            review_calls.append(correlation_id)
+            return ResumeReview(
+                resume_id=package.resume_id,
+                version=package.resume_version,
+                opportunity_version_id=package.opportunity_version_id,
+                profile_snapshot_id=UUID(int=11),
+                pdf_sha256=package.pdf_sha256,
+                approved_pdf_sha256=package.pdf_sha256,
+                approved_at=now,
+                current=True,
+                eligible_for_package=True,
+            )
+
+    approvals = Approvals(registry, Resumes(), lambda: now)
+    request = ApprovalRequest.model_validate(
+        {
+            "approved": True,
+            "package": {
+                "opportunityVersionId": str(draft.opportunity_version_id),
+                "resumeId": str(UUID(int=8)),
+                "resumeVersion": 1,
+                "pdfSha256": "a" * 64,
+            },
+        }
+    )
+
+    def approve(number: int) -> tuple[Receipt, bool]:
+        barrier.wait()
+        return approvals.approve(
+            actor,
+            draft.application_id,
+            request,
+            "concurrent-approval-0001",
+            SecretStr("synthetic-token"),
+            UUID(int=number),
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(approve, [100, 101])
+    assert first[0] == second[0]
+    assert {first[1], second[1]} == {False, True}
+    assert len(review_calls) == 1
+    assert approvals.read(actor, draft.application_id, first[0].approval_id) == first[0]
+    updated = registry.get(actor, draft.application_id)
+    assert updated is not None and updated.status == Status.READY_FOR_APPROVAL

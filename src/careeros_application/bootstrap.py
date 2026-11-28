@@ -16,6 +16,8 @@ from careeros_application.adapters.postgresql.migrations.runner import (
     SqlMigrations,
 )
 from careeros_application.adapters.postgresql.store import SqlDrafts
+from careeros_application.adapters.resumes import HttpResumeReviews
+from careeros_application.application.approvals import Approvals
 from careeros_application.application.drafts import Drafts
 from careeros_application.application.startup import StartApplication
 
@@ -25,11 +27,14 @@ class Settings(DatabaseSettings):
     oidc_audience: str = Field(min_length=1)
     oidc_jwks_url: AnyHttpUrl
     job_api_base_url: AnyHttpUrl
+    resume_api_base_url: AnyHttpUrl | None = None
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
-    @field_validator("oidc_issuer", "oidc_jwks_url", "job_api_base_url")
+    @field_validator("oidc_issuer", "oidc_jwks_url", "job_api_base_url", "resume_api_base_url")
     @classmethod
-    def trusted_address(cls, url: AnyHttpUrl) -> AnyHttpUrl:
+    def trusted_address(cls, url: AnyHttpUrl | None) -> AnyHttpUrl | None:
+        if url is None:
+            return None
         if url.username or url.password or url.query or url.fragment:
             raise ValueError("service URLs cannot contain credentials, queries or fragments")
         if url.scheme != "https" and url.host not in {"localhost", "127.0.0.1", "[::1]"}:
@@ -59,10 +64,18 @@ def create() -> FastAPI:
         str(config.oidc_issuer).rstrip("/"),
         config.oidc_audience,
     )
+    registry = SqlDrafts(engine)
+
+    def now() -> datetime:
+        return datetime.now(UTC)
+
     drafts = Drafts(
-        SqlDrafts(engine),
+        registry,
         HttpOwnedOpportunities(client, str(config.job_api_base_url)),
-        lambda: datetime.now(UTC),
+        now,
+    )
+    resumes = HttpResumeReviews(
+        client, str(config.resume_api_base_url) if config.resume_api_base_url else None
     )
 
     def close() -> None:
@@ -71,4 +84,10 @@ def create() -> FastAPI:
         finally:
             engine.dispose()
 
-    return create_app(drafts, StartApplication(SqlMigrations(engine)), identity, close)
+    return create_app(
+        drafts,
+        StartApplication(SqlMigrations(engine)),
+        identity,
+        close,
+        approvals=Approvals(registry, resumes, now),
+    )

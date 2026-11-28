@@ -12,6 +12,14 @@ from pydantic import SecretStr
 from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
 
+from careeros_application.application.approvals import (
+    ApplicationNotReviewable,
+    ApprovalRequest,
+    Approvals,
+    PackageMismatch,
+    Receipt,
+    ResumeNotEligible,
+)
 from careeros_application.application.drafts import (
     Actor,
     Application,
@@ -62,7 +70,22 @@ FAILURES: dict[type[Exception], tuple[int, str, str]] = {
         "ACTIVE_APPLICATION_EXISTS",
         "Confirm a separate application to create another draft for this opportunity.",
     ),
-    ReplayConflict: (409, "IDEMPOTENCY_KEY_REUSED", "Use a new key for a different draft request."),
+    ReplayConflict: (409, "IDEMPOTENCY_KEY_REUSED", "Use a new key for a different request."),
+    ApplicationNotReviewable: (
+        409,
+        "APPLICATION_NOT_REVIEWABLE",
+        "This application phase cannot be approved.",
+    ),
+    PackageMismatch: (
+        409,
+        "PACKAGE_MISMATCH",
+        "Review the exact opportunity and resume PDF before approving.",
+    ),
+    ResumeNotEligible: (
+        409,
+        "RESUME_NOT_ELIGIBLE",
+        "The resume is no longer eligible for an application package.",
+    ),
     InvalidKey: (400, "INVALID_IDEMPOTENCY_KEY", "Provide one valid Idempotency-Key header."),
     DependencyUnavailable: (
         503,
@@ -70,6 +93,13 @@ FAILURES: dict[type[Exception], tuple[int, str, str]] = {
         "The application service is temporarily unavailable.",
     ),
 }
+
+
+def idempotency_key(request: Request) -> str:
+    keys = request.headers.getlist("Idempotency-Key")
+    if len(keys) != 1 or not KEY.fullmatch(keys[0]):
+        raise InvalidKey
+    return keys[0]
 
 
 def correlation(request: Request) -> UUID:
@@ -126,6 +156,8 @@ def create_app(
     startup: StartApplication,
     identity: Identity,
     close: Callable[[], None],
+    *,
+    approvals: Approvals | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -205,11 +237,10 @@ def create_app(
         command: DraftRequest,
         credentials: Annotated[tuple[Actor, SecretStr], Depends(authenticate)],
     ) -> Application:
-        keys = request.headers.getlist("Idempotency-Key")
-        if len(keys) != 1 or not KEY.fullmatch(keys[0]):
-            raise InvalidKey
         actor, bearer = credentials
-        application, replayed = drafts.create(actor, command, keys[0], bearer, correlation(request))
+        application, replayed = drafts.create(
+            actor, command, idempotency_key(request), bearer, correlation(request)
+        )
         response.headers["Location"] = f"{PATH}/{application.application_id}"
         if replayed:
             response.headers["Idempotency-Replayed"] = "true"
@@ -221,5 +252,34 @@ def create_app(
         credentials: Annotated[tuple[Actor, SecretStr], Depends(authenticate)],
     ) -> Application:
         return drafts.read(credentials[0], application_id)
+
+    @app.post(f"{PATH}/{{application_id}}/approvals", status_code=201)
+    def approve(
+        request: Request,
+        response: Response,
+        application_id: UUID,
+        command: ApprovalRequest,
+        credentials: Annotated[tuple[Actor, SecretStr], Depends(authenticate)],
+    ) -> Receipt:
+        if approvals is None:
+            raise DependencyUnavailable
+        actor, bearer = credentials
+        receipt, replayed = approvals.approve(
+            actor, application_id, command, idempotency_key(request), bearer, correlation(request)
+        )
+        response.headers["Location"] = f"{PATH}/{application_id}/approvals/{receipt.approval_id}"
+        if replayed:
+            response.headers["Idempotency-Replayed"] = "true"
+        return receipt
+
+    @app.get(f"{PATH}/{{application_id}}/approvals/{{approval_id}}")
+    def read_approval(
+        application_id: UUID,
+        approval_id: UUID,
+        credentials: Annotated[tuple[Actor, SecretStr], Depends(authenticate)],
+    ) -> Receipt:
+        if approvals is None:
+            raise DependencyUnavailable
+        return approvals.read(credentials[0], application_id, approval_id)
 
     return app
