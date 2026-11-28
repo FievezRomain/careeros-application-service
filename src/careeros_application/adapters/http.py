@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from typing import Annotated, Protocol, cast
 from uuid import UUID, uuid4
 
-from fastapi import Depends, FastAPI, Request, Response
+from fastapi import Body, Depends, FastAPI, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from pydantic import SecretStr
 from starlette.exceptions import HTTPException
@@ -33,6 +33,16 @@ from careeros_application.application.drafts import (
     ReplayConflict,
 )
 from careeros_application.application.startup import StartApplication
+from careeros_application.application.tracking import (
+    Command,
+    InvalidHistoryCursor,
+    StaleCorrection,
+    StatusEvent,
+    StatusPage,
+    StatusTracking,
+    SubmissionConfirmationRequired,
+)
+from careeros_application.domain.lifecycle import InvalidTransition
 
 logger = logging.getLogger("careeros.application")
 PATH = "/v1/applications"
@@ -85,6 +95,22 @@ FAILURES: dict[type[Exception], tuple[int, str, str]] = {
         409,
         "RESUME_NOT_ELIGIBLE",
         "The resume is no longer eligible for an application package.",
+    ),
+    InvalidTransition: (409, "INVALID_TRANSITION", "The current phase does not allow this change."),
+    SubmissionConfirmationRequired: (
+        409,
+        "SUBMISSION_CONFIRMATION_REQUIRED",
+        "Explicitly confirm the submission before recording it.",
+    ),
+    StaleCorrection: (
+        409,
+        "STALE_CORRECTION",
+        "Correct the latest recorded change for the current status.",
+    ),
+    InvalidHistoryCursor: (
+        400,
+        "INVALID_HISTORY_CURSOR",
+        "Use a cursor from this application history.",
     ),
     InvalidKey: (400, "INVALID_IDEMPOTENCY_KEY", "Provide one valid Idempotency-Key header."),
     DependencyUnavailable: (
@@ -158,6 +184,7 @@ def create_app(
     close: Callable[[], None],
     *,
     approvals: Approvals | None = None,
+    tracking: StatusTracking | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -281,5 +308,43 @@ def create_app(
         if approvals is None:
             raise DependencyUnavailable
         return approvals.read(credentials[0], application_id, approval_id)
+
+    def status_tracking() -> StatusTracking:
+        if tracking is None:
+            raise DependencyUnavailable
+        return tracking
+
+    @app.post(f"{PATH}/{{application_id}}/transitions", status_code=201)
+    def record_status(
+        request: Request,
+        response: Response,
+        application_id: UUID,
+        command: Annotated[Command, Body()],
+        credentials: Annotated[tuple[Actor, SecretStr], Depends(authenticate)],
+    ) -> StatusEvent:
+        event, replayed = status_tracking().record(
+            credentials[0], application_id, command, idempotency_key(request), correlation(request)
+        )
+        response.headers["Location"] = f"{PATH}/{application_id}/history/{event.transition_id}"
+        if replayed:
+            response.headers["Idempotency-Replayed"] = "true"
+        return event
+
+    @app.get(f"{PATH}/{{application_id}}/history")
+    def history(
+        application_id: UUID,
+        credentials: Annotated[tuple[Actor, SecretStr], Depends(authenticate)],
+        page_size: Annotated[int, Query(alias="pageSize", ge=1, le=100)] = 20,
+        cursor: UUID | None = None,
+    ) -> StatusPage:
+        return status_tracking().history(credentials[0], application_id, cursor, page_size)
+
+    @app.get(f"{PATH}/{{application_id}}/history/{{transition_id}}")
+    def get_status(
+        application_id: UUID,
+        transition_id: UUID,
+        credentials: Annotated[tuple[Actor, SecretStr], Depends(authenticate)],
+    ) -> StatusEvent:
+        return status_tracking().read(credentials[0], application_id, transition_id)
 
     return app

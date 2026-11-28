@@ -5,12 +5,18 @@ from hashlib import blake2b
 from uuid import UUID
 
 from sqlalchemy import Connection, Engine, RowMapping, func, select
+from sqlalchemy.engine import ScalarResult
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.sql.elements import ColumnElement
 
-from careeros_application.adapters.postgresql.schema import applications, applications_approvals
+from careeros_application.adapters.postgresql.schema import (
+    application_history,
+    applications,
+    applications_approvals,
+)
 from careeros_application.application.approvals import Receipt
 from careeros_application.application.drafts import Actor, Application, DependencyUnavailable
+from careeros_application.application.tracking import StatusRecord
 from careeros_application.domain.lifecycle import TERMINAL, Status
 
 fields = tuple(applications.c[name] for name in Application.model_fields)
@@ -108,6 +114,64 @@ class OwnerDrafts:
             .values(status=status.value)
         )
 
+    def _history(
+        self, *conditions: ColumnElement[bool], limit: int = 1, reverse: bool = False
+    ) -> tuple[StatusRecord, ...]:
+        position = application_history.c.position
+        statement = (
+            select(application_history.c.payload)
+            .where(
+                application_history.c.tenant_id == self._owner["tenant_id"],
+                application_history.c.account_id == self._owner["account_id"],
+                *conditions,
+            )
+            .order_by(position.desc() if reverse else position)
+            .limit(limit)
+        )
+        payloads: ScalarResult[str] = self._connection.scalars(statement)
+        return tuple(StatusRecord.model_validate_json(payload) for payload in payloads)
+
+    def status_by_key(self, key: str) -> StatusRecord | None:
+        return next(iter(self._history(application_history.c.idempotency_key == key)), None)
+
+    def latest_status(self, application_id: UUID) -> StatusRecord | None:
+        return next(
+            iter(
+                self._history(application_history.c.application_id == application_id, reverse=True)
+            ),
+            None,
+        )
+
+    def get_status(self, application_id: UUID, event_id: UUID) -> StatusRecord | None:
+        return next(
+            iter(
+                self._history(
+                    application_history.c.application_id == application_id,
+                    application_history.c.transition_id == event_id,
+                )
+            ),
+            None,
+        )
+
+    def list_status(self, application_id: UUID, after: int, limit: int) -> tuple[StatusRecord, ...]:
+        return self._history(
+            application_history.c.application_id == application_id,
+            application_history.c.position > after,
+            limit=limit,
+        )
+
+    def insert_status(self, record: StatusRecord, key: str) -> None:
+        self._connection.execute(
+            application_history.insert().values(
+                **self._owner,
+                application_id=record.event.application_id,
+                transition_id=record.event.transition_id,
+                position=record.event.position,
+                idempotency_key=key,
+                payload=record.model_dump_json(by_alias=True),
+            )
+        )
+
 
 class SqlDrafts:
     def __init__(self, engine: Engine) -> None:
@@ -131,6 +195,22 @@ class SqlDrafts:
         try:
             with self._engine.connect() as connection:
                 return OwnerDrafts(connection, actor).get_approval(application_id, approval_id)
+        except SQLAlchemyError:
+            raise DependencyUnavailable from None
+
+    def get_status(self, actor: Actor, application_id: UUID, event_id: UUID) -> StatusRecord | None:
+        try:
+            with self._engine.connect() as connection:
+                return OwnerDrafts(connection, actor).get_status(application_id, event_id)
+        except SQLAlchemyError:
+            raise DependencyUnavailable from None
+
+    def list_status(
+        self, actor: Actor, application_id: UUID, after: int, limit: int
+    ) -> tuple[StatusRecord, ...]:
+        try:
+            with self._engine.connect() as connection:
+                return OwnerDrafts(connection, actor).list_status(application_id, after, limit)
         except SQLAlchemyError:
             raise DependencyUnavailable from None
 

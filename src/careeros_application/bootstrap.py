@@ -20,6 +20,7 @@ from careeros_application.adapters.resumes import HttpResumeReviews
 from careeros_application.application.approvals import Approvals
 from careeros_application.application.drafts import Drafts
 from careeros_application.application.startup import StartApplication
+from careeros_application.application.tracking import StatusTracking
 
 
 class Settings(DatabaseSettings):
@@ -90,4 +91,5 @@ def create() -> FastAPI:
         identity,
         close,
         approvals=Approvals(registry, resumes, now),
+        tracking=StatusTracking(registry, now),
     )

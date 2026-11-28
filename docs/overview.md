@@ -47,7 +47,7 @@ The same ID is forwarded to the Job API.
 Every creation enters the draft state. The domain guards progression to
 approval and requires user or provider confirmation for submission.
 Rejected, withdrawn and archived states are terminal for the current
-phase. Manual transition and history endpoints are specified separately.
+phase. The manual status API records changes to the lifecycle.
 
 Set `APPLICATION_DATABASE_URL`, `JOB_API_BASE_URL`, `OIDC_ISSUER`,
 `OIDC_AUDIENCE` and `OIDC_JWKS_URL`. The service applies and verifies
@@ -79,6 +79,28 @@ eligibility check.
 Migration 0002 adds the approval registry while preserving existing drafts.
 The migration runner accepts `downgrade --to-drafts` for the previous
 revision. Rollback of the approval table removes its audit data.
+
+## Manual status tracking
+
+`POST /v1/applications/{applicationId}/transitions` requires
+`applications:write` and an `Idempotency-Key`. A manual move follows the
+lifecycle and requires `confirmSubmitted: true` to declare submission.
+The audit event identifies the previous and resulting status, actor,
+correlation ID, time and optional note. The event and status update are
+committed together, and a repeated key returns the same event.
+
+A correction references the latest manual event for the current status.
+It can undo that event or select a valid move from its starting status.
+Reopening a terminal phase requires `kind: reopen`, creates a new draft
+phase and preserves the earlier entries. If another application in the
+same opportunity group is active, confirm the separate application.
+
+Read the entry at its `Location` or page through
+`GET /v1/applications/{applicationId}/history` with `applications:read`.
+History lists manual records in order. Approval receipts remain available
+at their own locations. Migration 0003 adds the history table to the owned
+database. Rollback to `--to-approvals` removes manual history while
+preserving applications and approval receipts.
 
 ## Non-goals
 
