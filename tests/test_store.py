@@ -33,6 +33,7 @@ from careeros_application.application.drafts import (
     Drafts,
     DuplicateApplication,
 )
+from careeros_application.application.tracking import Move, StatusEvent, StatusTracking
 from careeros_application.domain.lifecycle import Status
 
 OWNER = Actor(
@@ -240,3 +241,54 @@ def test_concurrent_approval_replays_one_receipt_and_keeps_draft_consistent(engi
     assert approvals.read(actor, draft.application_id, first[0].approval_id) == first[0]
     updated = registry.get(actor, draft.application_id)
     assert updated is not None and updated.status == Status.READY_FOR_APPROVAL
+
+
+def test_history_migration_rolls_back_to_approval_revision(engine: Engine) -> None:
+    migrations = SqlMigrations(engine)
+    migrations.apply_pending()
+    migrations.downgrade(to_approvals=True)
+    assert inspect(engine).has_table("application_approvals")
+    assert not inspect(engine).has_table("application_status_history")
+    assert not migrations.verify()
+    migrations.apply_pending()
+    assert migrations.verify()
+    assert inspect(engine).has_table("application_status_history")
+
+
+def test_concurrent_tracking_replays_one_entry_and_updates_status(engine: Engine) -> None:
+    SqlMigrations(engine).apply_pending()
+    instant = datetime.now(UTC)
+    draft = Application(
+        application_id=UUID(int=9),
+        opportunity_group_id=UUID(int=42),
+        opportunity_version_id=UUID(int=10),
+        status=Status.READY_FOR_APPROVAL,
+        created_at=instant,
+        separate_application_confirmed=False,
+    )
+    registry = SqlDrafts(engine)
+    with registry.write(OWNER) as writer:
+        writer.insert(draft, "existing-draft-0001")
+    tracking = StatusTracking(registry, lambda: instant)
+    command = Move.model_validate(
+        {
+            "kind": "transition",
+            "status": "submitted",
+            "confirmSubmitted": True,
+        }
+    )
+    barrier = Barrier(2, timeout=10)
+
+    def submit(number: int) -> tuple[StatusEvent, bool]:
+        barrier.wait()
+        return tracking.record(
+            OWNER, draft.application_id, command, "tracking-replay-0001", UUID(int=number)
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(submit, [100, 101])
+    assert first[0] == second[0]
+    assert {first[1], second[1]} == {False, True}
+    assert tracking.history(OWNER, draft.application_id, None, 20).items == (first[0],)
+    updated = registry.get(OWNER, draft.application_id)
+    assert updated is not None and updated.status == Status.SUBMITTED
