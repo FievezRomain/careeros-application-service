@@ -3,10 +3,12 @@ from sqlalchemy import (
     CheckConstraint,
     Column,
     DateTime,
+    ForeignKeyConstraint,
     Index,
     MetaData,
     String,
     Table,
+    Text,
     UniqueConstraint,
     Uuid,
 )
@@ -32,4 +34,20 @@ applications = Table(
         name="application_status",
     ),
     Index("ix_applications_owner_group", "tenant_id", "account_id", "opportunity_group_id"),
+)
+
+applications_approvals = Table(
+    "application_approvals",
+    metadata,
+    Column("tenant_id", Uuid(), primary_key=True),
+    Column("account_id", Uuid(), primary_key=True),
+    Column("application_id", Uuid(), primary_key=True),
+    Column("approval_id", Uuid(), primary_key=True),
+    Column("idempotency_key", String(128), nullable=False),
+    Column("payload", Text(), nullable=False),
+    ForeignKeyConstraint(
+        ("tenant_id", "account_id", "application_id"),
+        ("applications.tenant_id", "applications.account_id", "applications.application_id"),
+    ),
+    UniqueConstraint("tenant_id", "account_id", "idempotency_key"),
 )

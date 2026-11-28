@@ -47,13 +47,38 @@ The same ID is forwarded to the Job API.
 Every creation enters the draft state. The domain guards progression to
 approval and requires user or provider confirmation for submission.
 Rejected, withdrawn and archived states are terminal for the current
-phase. Approval actions and manual transition/history endpoints are
-separate stories.
+phase. Manual transition and history endpoints are specified separately.
 
 Set `APPLICATION_DATABASE_URL`, `JOB_API_BASE_URL`, `OIDC_ISSUER`,
 `OIDC_AUDIENCE` and `OIDC_JWKS_URL`. The service applies and verifies
 adapter-owned schema revisions before reporting readiness. The workspace
 publishes the versioned OpenAPI contract.
+
+## V1 package approval receipts
+
+`POST /v1/applications/{applicationId}/approvals` requires
+`applications:approve`, `resume:versions:read`, `profile:read` and
+`Idempotency-Key`. Send `approved: true` with the exact offer version,
+resume ID, resume version and PDF SHA-256 inside `package`.
+Set `RESUME_API_BASE_URL` to the Resume service's trusted origin.
+
+The service checks the owned Resume review for current eligibility, its
+artifact digest and its existing PDF approval. Ineligible evidence yields
+`RESUME_NOT_ELIGIBLE`. A version, offer or digest mismatch yields
+`PACKAGE_MISMATCH`. Only drafts and applications ready for approval
+can record a receipt. Creating the receipt and advancing the draft are
+one transaction.
+
+Read a receipt at the returned `Location` with `applications:read`.
+The receipt preserves the actor, date, correlation ID, profile snapshot
+and the exact offer and PDF references. The same key and request replay
+the original receipt. A regenerated PDF requires a fresh action and key.
+External submission requires its own action-time confirmation and fresh
+eligibility check.
+
+Migration 0002 adds the approval registry while preserving existing drafts.
+The migration runner accepts `downgrade --to-drafts` for the previous
+revision. Rollback of the approval table removes its audit data.
 
 ## Non-goals
 

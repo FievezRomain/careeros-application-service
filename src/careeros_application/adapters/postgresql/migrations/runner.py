@@ -15,9 +15,14 @@ from sqlalchemy import (
     text,
 )
 
-from careeros_application.adapters.postgresql.schema import applications, metadata
+from careeros_application.adapters.postgresql.schema import (
+    applications,
+    applications_approvals,
+    metadata,
+)
 
-HEAD = "0001_application_drafts"
+BASE = "0001_application_drafts"
+HEAD = "0002_application_approvals"
 ledger = Table("application_schema", MetaData(), Column("revision", String(80), primary_key=True))
 
 
@@ -54,6 +59,9 @@ class SqlMigrations:
             if not applied:
                 metadata.create_all(connection, checkfirst=False)
                 connection.execute(ledger.insert().values(revision=HEAD))
+            elif applied == (BASE,):
+                applications_approvals.create(connection)
+                connection.execute(ledger.update().values(revision=HEAD))
             elif applied != (HEAD,):
                 raise RuntimeError("unexpected application schema revision")
 
@@ -63,33 +71,44 @@ class SqlMigrations:
             return (
                 inspector.has_table(ledger.name)
                 and tuple(connection.scalars(select(ledger.c.revision))) == (HEAD,)
-                and inspector.has_table(applications.name)
-                and {column["name"] for column in inspector.get_columns(applications.name)}
-                == set(applications.c.keys())
+                and all(
+                    inspector.has_table(table.name)
+                    and {column["name"] for column in inspector.get_columns(table.name)}
+                    == set(table.c.keys())
+                    for table in metadata.tables.values()
+                )
             )
 
-    def downgrade(self) -> None:
+    def downgrade(self, *, to_drafts: bool = False) -> None:
         with self._engine.begin() as connection:
             _lock(connection)
             if not inspect(connection).has_table(ledger.name):
                 return
-            if tuple(connection.scalars(select(ledger.c.revision))) != (HEAD,):
+            applied: tuple[str, ...] = tuple(connection.scalars(select(ledger.c.revision)))
+            if applied == (HEAD,):
+                applications_approvals.drop(connection)
+                connection.execute(ledger.update().values(revision=BASE))
+            elif applied != (BASE,):
                 raise RuntimeError("unexpected application schema revision")
-            metadata.drop_all(connection, checkfirst=False)
-            ledger.drop(connection)
+            if not to_drafts:
+                applications.drop(connection)
+                ledger.drop(connection)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Migrate the owned application database")
     parser.add_argument("operation", choices=("upgrade", "downgrade"))
+    parser.add_argument("--to-drafts", action="store_true")
     args = parser.parse_args()
+    if args.to_drafts and args.operation != "downgrade":
+        parser.error("--to-drafts requires downgrade")
     engine = create_engine(DatabaseSettings().application_database_url.get_secret_value())
     try:
         migrations = SqlMigrations(engine)
         if args.operation == "upgrade":
             migrations.apply_pending()
             return int(not migrations.verify())
-        migrations.downgrade()
+        migrations.downgrade(to_drafts=args.to_drafts)
         return 0
     finally:
         engine.dispose()

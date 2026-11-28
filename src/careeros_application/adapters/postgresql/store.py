@@ -6,10 +6,12 @@ from uuid import UUID
 
 from sqlalchemy import Connection, Engine, RowMapping, func, select
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.sql.elements import ColumnElement
 
-from careeros_application.adapters.postgresql.schema import applications
+from careeros_application.adapters.postgresql.schema import applications, applications_approvals
+from careeros_application.application.approvals import Receipt
 from careeros_application.application.drafts import Actor, Application, DependencyUnavailable
-from careeros_application.domain.lifecycle import TERMINAL
+from careeros_application.domain.lifecycle import TERMINAL, Status
 
 fields = tuple(applications.c[name] for name in Application.model_fields)
 
@@ -67,6 +69,45 @@ class OwnerDrafts:
             )
         )
 
+    def _approval(self, *conditions: ColumnElement[bool]) -> Receipt | None:
+        statement = select(applications_approvals.c.payload).where(
+            applications_approvals.c.tenant_id == self._owner["tenant_id"],
+            applications_approvals.c.account_id == self._owner["account_id"],
+            *conditions,
+        )
+        payload = self._connection.execute(statement).scalar_one_or_none()
+        return Receipt.model_validate_json(payload) if payload is not None else None
+
+    def approval_by_key(self, key: str) -> Receipt | None:
+        return self._approval(applications_approvals.c.idempotency_key == key)
+
+    def get_approval(self, application_id: UUID, approval_id: UUID) -> Receipt | None:
+        return self._approval(
+            applications_approvals.c.application_id == application_id,
+            applications_approvals.c.approval_id == approval_id,
+        )
+
+    def insert_approval(self, receipt: Receipt, key: str) -> None:
+        self._connection.execute(
+            applications_approvals.insert().values(
+                **self._owner,
+                application_id=receipt.application_id,
+                approval_id=receipt.approval_id,
+                idempotency_key=key,
+                payload=receipt.model_dump_json(by_alias=True),
+            )
+        )
+
+    def update_status(self, application_id: UUID, status: Status) -> None:
+        self._connection.execute(
+            applications.update()
+            .where(
+                *self._scope,
+                applications.c.application_id == application_id,
+            )
+            .values(status=status.value)
+        )
+
 
 class SqlDrafts:
     def __init__(self, engine: Engine) -> None:
@@ -83,6 +124,13 @@ class SqlDrafts:
         try:
             with self._engine.connect() as connection:
                 return OwnerDrafts(connection, actor).by_key(key)
+        except SQLAlchemyError:
+            raise DependencyUnavailable from None
+
+    def get_approval(self, actor: Actor, application_id: UUID, approval_id: UUID) -> Receipt | None:
+        try:
+            with self._engine.connect() as connection:
+                return OwnerDrafts(connection, actor).get_approval(application_id, approval_id)
         except SQLAlchemyError:
             raise DependencyUnavailable from None
 
