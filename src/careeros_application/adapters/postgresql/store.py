@@ -14,12 +14,13 @@ from careeros_application.adapters.postgresql.schema import (
     applications,
     applications_approvals,
 )
-from careeros_application.application.approvals import Receipt
+from careeros_application.application.approvals import InvalidApprovalCursor, Receipt
 from careeros_application.application.drafts import (
     Actor,
     Application,
     DependencyUnavailable,
     InvalidApplicationCursor,
+    NotFound,
 )
 from careeros_application.application.tracking import StatusRecord
 from careeros_application.domain.lifecycle import TERMINAL, Status
@@ -47,6 +48,10 @@ class OwnerDrafts:
         self._scope = (
             applications.c.tenant_id == actor.tenant_id,
             applications.c.account_id == actor.account_id,
+        )
+        self._approval_scope = (
+            applications_approvals.c.tenant_id == actor.tenant_id,
+            applications_approvals.c.account_id == actor.account_id,
         )
 
     def get(self, application_id: UUID) -> Application | None:
@@ -102,8 +107,7 @@ class OwnerDrafts:
 
     def _approval(self, *conditions: ColumnElement[bool]) -> Receipt | None:
         statement = select(applications_approvals.c.payload).where(
-            applications_approvals.c.tenant_id == self._owner["tenant_id"],
-            applications_approvals.c.account_id == self._owner["account_id"],
+            *self._approval_scope,
             *conditions,
         )
         payload = self._connection.execute(statement).scalar_one_or_none()
@@ -117,6 +121,24 @@ class OwnerDrafts:
             applications_approvals.c.application_id == application_id,
             applications_approvals.c.approval_id == approval_id,
         )
+
+    def list_approvals(
+        self, application_id: UUID, cursor: UUID | None, limit: int
+    ) -> tuple[Receipt, ...]:
+        if self.get(application_id) is None:
+            raise NotFound
+        table = applications_approvals
+        statement = select(table.c.payload).where(
+            *self._approval_scope, table.c.application_id == application_id
+        )
+        if cursor is not None:
+            if self.get_approval(application_id, cursor) is None:
+                raise InvalidApprovalCursor
+            statement = statement.where(table.c.approval_id > cursor)
+        payloads: ScalarResult[str] = self._connection.scalars(
+            statement.order_by(table.c.approval_id).limit(limit)
+        )
+        return tuple(Receipt.model_validate_json(payload) for payload in payloads)
 
     def insert_approval(self, receipt: Receipt, key: str) -> None:
         self._connection.execute(
@@ -229,6 +251,15 @@ class SqlDrafts:
         try:
             with self._engine.connect() as connection:
                 return OwnerDrafts(connection, actor).get_approval(application_id, approval_id)
+        except SQLAlchemyError:
+            raise DependencyUnavailable from None
+
+    def list_approvals(
+        self, actor: Actor, application_id: UUID, cursor: UUID | None, limit: int
+    ) -> tuple[Receipt, ...]:
+        try:
+            with self._engine.connect() as connection:
+                return OwnerDrafts(connection, actor).list_approvals(application_id, cursor, limit)
         except SQLAlchemyError:
             raise DependencyUnavailable from None
 
