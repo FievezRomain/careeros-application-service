@@ -38,7 +38,13 @@ separate application. The owner-scoped transaction serializes concurrent
 creations and persists the key atomically with the draft. Reusing a bound
 key with a changed request produces `IDEMPOTENCY_KEY_REUSED`.
 
-`GET /v1/applications/{applicationId}` requires `applications:read`.
+`GET /v1/applications` lists owned applications in reverse creation order.
+It accepts `pageSize`, the previous page's `cursor` and an optional exact
+`opportunityVersionId`. The next cursor is `null` on the last page. A
+cursor outside the owner or selected offer scope is rejected.
+
+`GET /v1/applications` and `GET /v1/applications/{applicationId}` require
+`applications:read`.
 Database reads are scoped to the validated tenant and account. Absent or
 differently owned records return the same 404 response. API errors use
 Problem Details and logs record only the status and correlation ID.

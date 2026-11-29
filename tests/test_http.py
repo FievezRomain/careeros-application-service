@@ -168,6 +168,37 @@ def test_duplicate_group_and_account_isolation(
         assert own.status_code == 201
 
 
+def test_list_uses_a_tenant_scoped_cursor_with_equal_creation_times(
+    api: tuple[TestClient, list[httpx2.Request]],
+) -> None:
+    client, _ = api
+    ids = []
+    for number in (10, 11):
+        response = client.post(
+            PATH,
+            headers=token(OWNER, f"{KEY}-{number}"),
+            json={
+                "opportunityVersionId": str(UUID(int=number)),
+                "confirmSeparateApplication": True,
+            },
+        )
+        assert response.status_code == 201
+        ids.append(response.json()["applicationId"])
+    ids.sort(reverse=True)
+    page = client.get(PATH, headers=token(OWNER), params={"pageSize": 1})
+    assert page.status_code == 200
+    assert page.json()["items"][0]["applicationId"] == ids[0]
+    assert page.json()["page"]["nextCursor"] == ids[0]
+    rest = client.get(PATH, headers=token(OWNER), params={"pageSize": 1, "cursor": ids[0]})
+    assert rest.status_code == 200
+    assert rest.json()["items"][0]["applicationId"] == ids[1]
+    assert rest.json()["page"]["nextCursor"] is None
+    assert client.get(PATH, headers=token(WRITE_ONLY)).status_code == 403
+    assert client.get(PATH, headers=token(TENANT)).json()["items"] == []
+    assert client.get(PATH, headers=token(TENANT), params={"cursor": ids[0]}).status_code == 400
+    assert client.get(PATH, headers=token(OWNER), params={"pageSize": 101}).status_code == 422
+
+
 def test_authentication_validation_and_safe_logging(
     api: tuple[TestClient, list[httpx2.Request]], caplog: pytest.LogCaptureFixture
 ) -> None:

@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from hashlib import blake2b
 from uuid import UUID
 
-from sqlalchemy import Connection, Engine, RowMapping, func, select
+from sqlalchemy import Connection, Engine, RowMapping, func, select, tuple_
 from sqlalchemy.engine import ScalarResult
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.sql.elements import ColumnElement
@@ -15,16 +15,19 @@ from careeros_application.adapters.postgresql.schema import (
     applications_approvals,
 )
 from careeros_application.application.approvals import Receipt
-from careeros_application.application.drafts import Actor, Application, DependencyUnavailable
+from careeros_application.application.drafts import (
+    Actor,
+    Application,
+    DependencyUnavailable,
+    InvalidApplicationCursor,
+)
 from careeros_application.application.tracking import StatusRecord
 from careeros_application.domain.lifecycle import TERMINAL, Status
 
 fields = tuple(applications.c[name] for name in Application.model_fields)
 
 
-def _application(row: RowMapping | None) -> Application | None:
-    if row is None:
-        return None
+def _application(row: RowMapping) -> Application:
     payload = dict(row)
     created = payload["created_at"]
     if isinstance(created, datetime):
@@ -50,11 +53,33 @@ class OwnerDrafts:
         statement = select(*fields).where(
             *self._scope, applications.c.application_id == application_id
         )
-        return _application(self._connection.execute(statement).mappings().one_or_none())
+        row = self._connection.execute(statement).mappings().one_or_none()
+        return _application(row) if row is not None else None
+
+    def list_owned(
+        self, version_id: UUID | None, cursor: UUID | None, limit: int
+    ) -> tuple[Application, ...]:
+        created = applications.c.created_at
+        application_id = applications.c.application_id
+        statement = select(*fields).where(*self._scope)
+        if version_id is not None:
+            statement = statement.where(applications.c.opportunity_version_id == version_id)
+        if cursor is not None:
+            after = self.get(cursor)
+            if after is None or (
+                version_id is not None and after.opportunity_version_id != version_id
+            ):
+                raise InvalidApplicationCursor
+            statement = statement.where(
+                tuple_(created, application_id) < tuple_(after.created_at, after.application_id)
+            )
+        statement = statement.order_by(created.desc(), application_id.desc()).limit(limit)
+        return tuple(_application(row) for row in self._connection.execute(statement).mappings())
 
     def by_key(self, key: str) -> Application | None:
         statement = select(*fields).where(*self._scope, applications.c.idempotency_key == key)
-        return _application(self._connection.execute(statement).mappings().one_or_none())
+        row = self._connection.execute(statement).mappings().one_or_none()
+        return _application(row) if row is not None else None
 
     def has_active(self, group_id: UUID) -> bool:
         statement = (
@@ -181,6 +206,15 @@ class SqlDrafts:
         try:
             with self._engine.connect() as connection:
                 return OwnerDrafts(connection, actor).get(application_id)
+        except SQLAlchemyError:
+            raise DependencyUnavailable from None
+
+    def list_owned(
+        self, actor: Actor, version_id: UUID | None, cursor: UUID | None, limit: int
+    ) -> tuple[Application, ...]:
+        try:
+            with self._engine.connect() as connection:
+                return OwnerDrafts(connection, actor).list_owned(version_id, cursor, limit)
         except SQLAlchemyError:
             raise DependencyUnavailable from None
 
