@@ -38,6 +38,19 @@ class Application(Contract):
     separate_application_confirmed: bool
 
 
+class ApplicationCursor(Contract):
+    next_cursor: UUID | None
+
+
+class ApplicationPage(Contract):
+    items: tuple[Application, ...]
+    page: ApplicationCursor
+
+
+class InvalidApplicationCursor(Exception):
+    pass
+
+
 class Denied(Exception):
     pass
 
@@ -74,6 +87,10 @@ class DraftWriter(Protocol):
 
 class DraftRegistry(Protocol):
     def get(self, actor: Actor, application_id: UUID) -> Application | None: ...
+
+    def list_owned(
+        self, actor: Actor, version_id: UUID | None, cursor: UUID | None, limit: int
+    ) -> tuple[Application, ...]: ...
 
     def by_key(self, actor: Actor, key: str) -> Application | None: ...
 
@@ -126,6 +143,20 @@ class Drafts:
             )
             writer.insert(application, key)
         return application, False
+
+    def list_owned(
+        self, actor: Actor, version_id: UUID | None, cursor: UUID | None, page_size: int
+    ) -> ApplicationPage:
+        if "applications:read" not in actor.scopes:
+            raise Denied
+        records = self._registry.list_owned(actor, version_id, cursor, page_size + 1)
+        items = records[:page_size]
+        return ApplicationPage(
+            items=items,
+            page=ApplicationCursor(
+                next_cursor=items[-1].application_id if len(records) > page_size else None
+            ),
+        )
 
     def read(self, actor: Actor, application_id: UUID) -> Application:
         if "applications:read" not in actor.scopes:

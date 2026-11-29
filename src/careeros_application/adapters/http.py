@@ -23,12 +23,14 @@ from careeros_application.application.approvals import (
 from careeros_application.application.drafts import (
     Actor,
     Application,
+    ApplicationPage,
     Contract,
     Denied,
     DependencyUnavailable,
     DraftRequest,
     Drafts,
     DuplicateApplication,
+    InvalidApplicationCursor,
     NotFound,
     ReplayConflict,
 )
@@ -106,6 +108,11 @@ FAILURES: dict[type[Exception], tuple[int, str, str]] = {
         409,
         "STALE_CORRECTION",
         "Correct the latest recorded change for the current status.",
+    ),
+    InvalidApplicationCursor: (
+        400,
+        "INVALID_APPLICATION_CURSOR",
+        "Use a cursor from this application list.",
     ),
     InvalidHistoryCursor: (
         400,
@@ -198,7 +205,7 @@ def create_app(
 
     app = FastAPI(
         title="CareerOS Application API",
-        version="1.0.0",
+        version="1.3.0",
         lifespan=lifespan,
         openapi_url=None,
     )
@@ -256,6 +263,15 @@ def create_app(
         if app.state.ready:
             return JSONResponse({"status": "ready"})
         return problem(request, 503, "UNAVAILABLE", "The application service is starting.")
+
+    @app.get(PATH)
+    def list_applications(
+        credentials: Annotated[tuple[Actor, SecretStr], Depends(authenticate)],
+        page_size: Annotated[int, Query(alias="pageSize", ge=1, le=100)] = 20,
+        cursor: UUID | None = None,
+        version_id: Annotated[UUID | None, Query(alias="opportunityVersionId")] = None,
+    ) -> ApplicationPage:
+        return drafts.list_owned(credentials[0], version_id, cursor, page_size)
 
     @app.post(PATH, status_code=201)
     def create_draft(
