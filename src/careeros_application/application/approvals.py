@@ -9,6 +9,7 @@ from pydantic import AwareDatetime, ConfigDict, Field, SecretStr, StrictBool, fi
 from careeros_application.application.drafts import (
     Actor,
     Application,
+    ApplicationCursor,
     Contract,
     Denied,
     NotFound,
@@ -51,6 +52,11 @@ class Receipt(Contract):
     correlation_id: UUID
 
 
+class ReceiptPage(Contract):
+    items: tuple[Receipt, ...]
+    page: ApplicationCursor
+
+
 class ResumeReview(Contract):
     resume_id: UUID
     version: VersionNumber
@@ -68,6 +74,10 @@ class PackageMismatch(Exception):
 
 
 class ResumeNotEligible(Exception):
+    pass
+
+
+class InvalidApprovalCursor(Exception):
     pass
 
 
@@ -93,6 +103,10 @@ class ApprovalRegistry(Protocol):
     def get_approval(
         self, actor: Actor, application_id: UUID, approval_id: UUID
     ) -> Receipt | None: ...
+
+    def list_approvals(
+        self, actor: Actor, application_id: UUID, cursor: UUID | None, limit: int
+    ) -> tuple[Receipt, ...]: ...
 
     def write(self, actor: Actor) -> AbstractContextManager[ApprovalWriter]: ...
 
@@ -169,6 +183,20 @@ class Approvals:
                     application_id, transition(application.status, Status.READY_FOR_APPROVAL)
                 )
         return receipt, False
+
+    def list_owned(
+        self, actor: Actor, application_id: UUID, cursor: UUID | None, page_size: int
+    ) -> ReceiptPage:
+        if "applications:read" not in actor.scopes:
+            raise Denied
+        records = self._registry.list_approvals(actor, application_id, cursor, page_size + 1)
+        items = records[:page_size]
+        return ReceiptPage(
+            items=items,
+            page=ApplicationCursor(
+                next_cursor=items[-1].approval_id if len(records) > page_size else None
+            ),
+        )
 
     def read(self, actor: Actor, application_id: UUID, approval_id: UUID) -> Receipt:
         if "applications:read" not in actor.scopes:

@@ -16,8 +16,10 @@ from careeros_application.application.approvals import (
     ApplicationNotReviewable,
     ApprovalRequest,
     Approvals,
+    InvalidApprovalCursor,
     PackageMismatch,
     Receipt,
+    ReceiptPage,
     ResumeNotEligible,
 )
 from careeros_application.application.drafts import (
@@ -114,6 +116,11 @@ FAILURES: dict[type[Exception], tuple[int, str, str]] = {
         "INVALID_APPLICATION_CURSOR",
         "Use a cursor from this application list.",
     ),
+    InvalidApprovalCursor: (
+        400,
+        "INVALID_APPROVAL_CURSOR",
+        "Use a cursor from the approvals of this application.",
+    ),
     InvalidHistoryCursor: (
         400,
         "INVALID_HISTORY_CURSOR",
@@ -205,7 +212,7 @@ def create_app(
 
     app = FastAPI(
         title="CareerOS Application API",
-        version="1.3.0",
+        version="1.4.0",
         lifespan=lifespan,
         openapi_url=None,
     )
@@ -314,6 +321,17 @@ def create_app(
         if replayed:
             response.headers["Idempotency-Replayed"] = "true"
         return receipt
+
+    @app.get(f"{PATH}/{{application_id}}/approvals")
+    def list_approvals(
+        application_id: UUID,
+        credentials: Annotated[tuple[Actor, SecretStr], Depends(authenticate)],
+        page_size: Annotated[int, Query(alias="pageSize", ge=1, le=100)] = 20,
+        cursor: UUID | None = None,
+    ) -> ReceiptPage:
+        if approvals is None:
+            raise DependencyUnavailable
+        return approvals.list_owned(credentials[0], application_id, cursor, page_size)
 
     @app.get(f"{PATH}/{{application_id}}/approvals/{{approval_id}}")
     def read_approval(

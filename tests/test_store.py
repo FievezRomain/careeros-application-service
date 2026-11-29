@@ -22,6 +22,7 @@ from careeros_application.adapters.postgresql.store import SqlDrafts
 from careeros_application.application.approvals import (
     ApprovalRequest,
     Approvals,
+    InvalidApprovalCursor,
     Package,
     Receipt,
     ResumeReview,
@@ -32,6 +33,7 @@ from careeros_application.application.drafts import (
     DraftRequest,
     Drafts,
     DuplicateApplication,
+    NotFound,
 )
 from careeros_application.application.tracking import Move, StatusEvent, StatusTracking
 from careeros_application.domain.lifecycle import Status
@@ -239,6 +241,15 @@ def test_concurrent_approval_replays_one_receipt_and_keeps_draft_consistent(engi
     assert {first[1], second[1]} == {False, True}
     assert len(review_calls) == 1
     assert approvals.read(actor, draft.application_id, first[0].approval_id) == first[0]
+    page = approvals.list_owned(actor, draft.application_id, None, 1)
+    assert page.items == (first[0],)
+    assert page.page.next_cursor is None
+    assert approvals.list_owned(actor, draft.application_id, first[0].approval_id, 1).items == ()
+    with pytest.raises(InvalidApprovalCursor):
+        approvals.list_owned(actor, draft.application_id, UUID(int=99), 1)
+    outsider = actor.model_copy(update={"tenant_id": UUID(int=98)})
+    with pytest.raises(NotFound):
+        approvals.list_owned(outsider, draft.application_id, None, 1)
     updated = registry.get(actor, draft.application_id)
     assert updated is not None and updated.status == Status.READY_FOR_APPROVAL
 
