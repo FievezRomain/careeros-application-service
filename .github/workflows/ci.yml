@@ -28,7 +28,7 @@ jobs:
       TEST_APPLICATION_DATABASE_URL: postgresql+psycopg://careeros_application:test-only@localhost:5432/careeros_application_test
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version-file: .python-version
       - run: python -m pip install uv==0.13.9
