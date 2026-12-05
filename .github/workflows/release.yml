@@ -59,8 +59,16 @@ jobs:
           file: Dockerfile
           platforms: linux/amd64
           push: false
+          load: true
+          tags: careeros-api:ci
           cache-from: type=gha,scope=container
           cache-to: type=gha,mode=max,scope=container
+      - name: Verify the image accepts a deployment command
+        shell: bash
+        run: |
+          docker image inspect careeros-api:ci |
+            jq -e '.[0].Config.Entrypoint | (. // []) == []'
+          docker run --rm careeros-api:ci uvicorn --version
 
   release:
     if: ${{ github.event_name == 'push' }}
