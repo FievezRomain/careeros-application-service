@@ -1,0 +1,47 @@
+name-template: 'v$RESOLVED_VERSION'
+tag-template: 'v$RESOLVED_VERSION'
+
+categories:
+  - title: Features
+    when:
+      - labels: [feature, enhancement, minor]
+      - conventional:
+          type: feat
+  - title: Fixes
+    when:
+      - labels: [bug, bugfix, fix, patch]
+      - conventional:
+          types: [fix, perf]
+  - title: Maintenance
+    when:
+      labels: [chore, dependencies, documentation]
+  - title: Other changes
+
+  - type: version-resolver
+    semver-increment: major
+    when:
+      - labels: [major, breaking]
+      - conventional:
+          breaking: true
+  - type: version-resolver
+    semver-increment: minor
+    when:
+      - labels: [minor, feature, enhancement]
+      - conventional:
+          type: feat
+  - type: version-resolver
+    semver-increment: patch
+    when:
+      - labels: [patch, bug, bugfix, fix]
+      - conventional:
+          types: [fix, perf]
+  - type: version-resolver
+    semver-increment: patch
+
+change-template: '- $TITLE (#$NUMBER) @$AUTHOR'
+change-title-escapes: '\<*_&'
+template: |
+  ## Changes
+
+  $CHANGES
+
